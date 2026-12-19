@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native academic slides. Specialist module: editor, v4.1.3."""
+"""Native academic slides. Specialist module: editor, v7.1.0."""
 
 from __future__ import annotations
 
@@ -46,8 +46,8 @@ import native_deck as native
 import evidence
 import editor as specialist
 
-ENGINE_VERSION = "4.1.3"
-DEFAULT_PPTX_NAME = "academic-presentation.pptx"
+ENGINE_VERSION = "7.1.0"
+DEFAULT_PPTX_NAME = "presentation.pptx"
 
 
 def _resolve_pptx_name(
@@ -165,7 +165,7 @@ def _extract_pdf_text(path: pathlib.Path) -> tuple[str, str]:
     if pdftotext:
         try:
             p = subprocess.run(
-                [pdftotext, "-layout", str(path), "-"], capture_output=True, text=True, timeout=30
+                [pdftotext, "-layout", str(path), "-"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30
             )
             if p.returncode == 0 and p.stdout.strip():
                 return "\n\n".join(
@@ -600,6 +600,7 @@ def _try_render_previews(
                     str(temp),
                     str(pptx_path.resolve()),
                 ],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=80,
                 env=env,
@@ -635,6 +636,7 @@ def _try_render_previews(
                         str(pdf_path),
                         str(output_dir / prefix),
                     ],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     timeout=50,
                 )
@@ -896,6 +898,15 @@ def cmd_init(args: argparse.Namespace) -> int:
                     wo = json.loads(txt)
                     if isinstance(wo, dict):
                         workorder_obj.update(wo)
+                        for alias_k, canon_k in (
+                            ("target_slide_count", "slide_count_target"),
+                            ("target_slides", "slide_count_target"),
+                            ("duration_min", "time_budget_minutes"),
+                            ("starting_deck", "starting_deck_rel"),
+                            ("template", "template_rel"),
+                        ):
+                            if wo.get(alias_k) and not workorder_obj.get(canon_k):
+                                workorder_obj[canon_k] = wo[alias_k]
                 except Exception:
                     pass
         else:
@@ -1279,7 +1290,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                     sl.get(k)
                     for k in ("title", "bullets", "speaker_notes", "verified_metrics", "claim_links")
                 )
-                and not any(evidence.quantities(p.get("new", "")) or "quote" in p or "source" in p for p in sl.get("patches", []))
+                and not any(evidence.quantities(str(p.get("new", ""))) or "quote" in p or "source" in p for p in sl.get("patches", []))
                 and not (sl.get("chart") or {}).get("evidence")
             ):
                 ledger.append(
@@ -1499,6 +1510,13 @@ def cmd_build(args: argparse.Namespace) -> int:
             flag(issue)
     for gw in quality.get("pdf_geometry_warnings", []):
         warnings.append(f"pdf_geometry:{gw}")
+    font_audit = native.audit_font_substitution(
+        pptx_path,
+        (output_dir / preview_info["pdf_file"]) if preview_info.get("pdf_file") else None,
+    )
+    quality["font_substitution_audit"] = font_audit
+    for fw in font_audit.get("warnings", []):
+        warnings.append(fw)
     if quality.get("pdf_text_check") == "unavailable":
         warnings.append("Inspect PDF text visually. Install PyMuPDF for text matching.")
     write_json_lf(output_dir / "page-audit.json", quality)
@@ -1533,6 +1551,54 @@ def cmd_build(args: argparse.Namespace) -> int:
                 }
             )
     write_text_lf(output_dir / "slide-plan-table.csv", cbuf.getvalue())
+
+    # Export human-readable & CSV slide-by-slide evidence map (covering both edited & preserved/generated pages)
+    ledger_by_slide = {}
+    for ent in ledger:
+        if isinstance(ent, dict) and ent.get("slide") is not None:
+            ledger_by_slide[int(ent["slide"])] = ent
+    em_md = [
+        f"# Slide-by-Slide Evidence Map — {spec.get('deck_title', cid)}",
+        "",
+        "| Slide | Role | Title | Source Locator(s) | Verbatim Anchor / Revision Evidence | Status |",
+        "|---:|---|---|---|---|---|",
+    ]
+    em_rows: list[dict[str, Any]] = []
+    slides_with_anchors = 0
+    for idx, page in enumerate(quality["pages"], 1):
+        sl = planned.get(idx, {"slide_number": idx, "narrative_role": "preserved"})
+        ancs = [a for a in (sl.get("source_anchors") or []) if isinstance(a, dict)]
+        if ancs:
+            slides_with_anchors += 1
+        locs = "; ".join(f"{a.get('source_rel', '')} ({a.get('locator', '')})" for a in ancs if a.get("source_rel"))
+        if not locs and spec.get("mode") == "edit_existing":
+            locs = f"{spec.get('starting_deck_rel', 'starting.pptx')} (Slide {idx})"
+        quotes = " | ".join(str(a.get("quote", "")).strip()[:80] for a in ancs if a.get("quote"))
+        if not quotes and sl.get("edit_reason"):
+            quotes = str(sl["edit_reason"])[:80]
+        elif not quotes and page.get("untouched_xml"):
+            quotes = "Preserved untouched from starting deck (XML SHA-256 verified)"
+        l_ent = ledger_by_slide.get(idx, {})
+        st_lbl = l_ent.get("anchor_status", "verified" if (ancs or page.get("untouched_xml") or l_ent) else "preserved")
+        role_lbl = str(sl.get("narrative_role") or ("preserved" if page.get("untouched_xml") else ""))
+        ttl = str(page.get("title") or sl.get("title") or "")
+        em_md.append(
+            f"| {idx} | `{role_lbl}` | {ttl.replace('|', '/')} | `{locs.replace('|', '/')}` | {quotes.replace('|', '/')} | `{st_lbl}` |"
+        )
+        em_rows.append({
+            "slide_number": idx,
+            "narrative_role": role_lbl,
+            "title": ttl,
+            "source_locators": locs,
+            "evidence_summary": quotes,
+            "status": st_lbl,
+        })
+    write_text_lf(output_dir / "evidence-map.md", "\n".join(em_md) + "\n")
+    ebuf = io.StringIO()
+    ew = csv.DictWriter(ebuf, fieldnames=["slide_number", "narrative_role", "title", "source_locators", "evidence_summary", "status"])
+    ew.writeheader()
+    ew.writerows(em_rows)
+    write_text_lf(output_dir / "evidence-map.csv", ebuf.getvalue())
 
     # Export the actual talk track, including preserved pages.
     sn_lines = [f"# Speaker Notes & Source Anchors — {spec.get('deck_title', cid)}", ""]
@@ -1628,6 +1694,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         "deck-spec.snapshot.json",
         "page-audit.json",
         "claim-source-map.json",
+        "evidence-map.md",
+        "evidence-map.csv",
         "slide-plan-table.csv",
         "speaker-notes.md",
         "slide-diff-ledger.json",
@@ -1681,6 +1749,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             return str(x).replace("\n", " / ")
 
         lines.append("原稿备份的 SHA-256 为 " + str(protected.get("backup_sha256","未核实")) + "。")
+        lines.append(f"如需一键回退至修改前原稿：`cp starting_deck_backup.pptx {pptx_name}`。")
         lines.append("请对照改动页码、对象名称和备注，以回读记录中的 reopened_match 为准。")
         if "readback_incomplete" in quality:
             lines.append("保存后复核未完成，请逐项检查成稿与原稿。")
@@ -1694,7 +1763,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                     label += f"（第 {op['cell'][0] + 1} 行第 {op['cell'][1] + 1} 列）"
                 if op["operation"] == "replace_image":
                     lines.append(f"- {label}　换用 {op['image_rel']}，在原图框内等比居中。")
-                elif op["operation"] == "replace_chart_data":
+                elif op["operation"] in ("replace_chart_data", "update_chart_point"):
                     old_chart, new_chart = op["before"], op["after"]
 
                     def points(chart):
@@ -1721,6 +1790,10 @@ def cmd_build(args: argparse.Namespace) -> int:
                     lines.append(f"- {label}　{short(op['before'])} → {short(op['after'])}")
                 if op.get("workbook_verified"):
                     lines.append(f"  数据文件 {op['source']['source']}，已核对图表和内嵌工作簿。")
+            sl_entry = planned.get(d["slide_number"], {})
+            ancs_d = [a for a in (sl_entry.get("source_anchors") or []) if isinstance(a, dict) and a.get("source_rel")]
+            if ancs_d:
+                lines.append("  证据定位：" + "；".join(f"`{a['source_rel']}` ({a.get('locator', '')})" for a in ancs_d))
             lines.append("")
         keep = [str(p["page"]) for p in quality["pages"] if p.get("untouched_xml")]
         if keep:
@@ -1744,12 +1817,18 @@ def cmd_build(args: argparse.Namespace) -> int:
         "export_artifact": preview_info.get("pdf_file"),
         "content_map": quality["pages"],
         "compliance_checks": {"file_verified": pptx_ok, "audit": "page-audit.json", "problems": errors, "warnings": warnings},
+        "evidence_coverage": {
+            "slides_total": actual_slides,
+            "slides_with_explicit_anchors": slides_with_anchors,
+            "evidence_map_files": ["evidence-map.md", "evidence-map.csv", "claim-source-map.json"],
+        },
         "render_checks": {
             "pptx_verified": pptx_ok,
             "pdf_rendered": bool(preview_info.get("pdf_rendered")),
             "png_count": len(preview_info.get("png_previews", [])),
             "contact_sheet": "deck_contact_sheet.png" if (output_dir / "deck_contact_sheet.png").is_file() else None,
             "pdf_geometry_summary": quality.get("pdf_geometry_summary", {"available": False, "pages_audited": 0}),
+            "font_substitution_audit": quality.get("font_substitution_audit", {}),
         },
         "slides_plan": slides_spec,
         "change_records": diffs,

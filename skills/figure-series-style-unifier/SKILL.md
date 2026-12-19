@@ -3,19 +3,19 @@ name: figure-series-style-unifier
 description: Unify scientific figure series with shared reusable vector assets, locked palette/typography/strokes/corner-radii, and canonical terminology (G01). Supports three execution paths in one lightweight engine — Path A deterministic SVG restyling (CSS <style> strip/inline, same-dir asset/series disambiguation, <symbol>/<use> binding with object-label fallback and required_counts audit), Path B editable new-figure composition from locked configs, and Path C missing-figure image-model prompt & seamless backfill — plus incremental inherit-config, flat/nested output_contract routing, swatch contact-sheet review, and reusable style/asset delivery.
 license: MIT
 metadata:
-  version: "4.1.1"
-  compatibility: "Python 3.9+ with Pillow (optional cairosvg / pymupdf / rsvg-convert)"
+  version: "7.1.0"
+  compatibility: "Python 3.9+ with Pillow (optional cairosvg / pymupdf / rsvg-convert / resvg)"
 ---
 
-# 科研绘图｜G01 系列图素材复用与风格统一（v4.1）
+# 科研绘图｜G01 系列图素材复用与风格统一（v7.1）
 
 > 预算护栏：**64 请求 / 900 秒 / 16,384 tokens**。基于轻量双脚本引擎（`series_style_engine.py` + `core_guardrails.py`），按 **盘点锁规 (`init` / `inherit-config`) → 三路径统一与增补 (`Path A / B / C`) → 量化复核与契约交付 (`build` + `verify`)** 三步闭环执行。详尽规则与提示词模板见 [references/domain-rules.md](references/domain-rules.md)。
 
 ## 不可违背的 4 条硬红线
 
-1. **科学内容与拓扑零篡改**：完整保留原有对象数量、阶段顺序、布局朝向、箭头起点/方向/虚实线、数值、单位大小写（`mW`≠`MW`、`mg`≠`Mg`）、比较符、上下标与限定语；绝不臆造科学内容。
-2. **指定素材与样式真复用**：同一对象跨图使用案例提供的同一素材（`<symbol>`/`<use>` 复用）与同一套锁定视觉规则（`style_tokens` + `color_remapping` + `term_replacements` + `assets_map`），禁止用粗糙自绘替代给定素材。
-3. **零旧样式残留**：统一后的 SVG 必须剥离并内联旧 `<style>` CSS（含 `:root` 变量、`var()`、`rgba()`、`hsl()` 与命名色），不留 off-palette 杂色或未统一字体。
+1. **科学内容与拓扑零篡改**：完整保留原有对象数量、阶段顺序、布局朝向、箭头起点/方向/虚实线、数值、单位大小写（`mW`≠`MW`、`mg`≠`Mg`）、比较符、上下标与限定语；仅在 `terms.csv` 显式授权时规范化单位写法（如 `10 ml -> 10 mL`、`37 C -> 37 °C`），绝不臆造科学内容。
+2. **指定素材与样式真复用**：同一对象跨图使用案例提供的同一素材（`<symbol>`/`<use>` 复用）与同一套锁定视觉规则（`style_tokens` + `color_remapping` + `term_replacements` + `assets_map`），保持 `<symbol>` 内部线条比例且图标不压字，禁止用粗糙自绘替代给定素材。
+3. **零旧样式残留与安全收敛**：统一后的 SVG 必须剥离并内联旧 `<style>` CSS（含 `:root` 变量、`var()`、`rgba()` 透明度乘法、`hsl()` 与 148 个 CSS 命名色），自动对齐 `<marker>` 箭头色、保护中性暗色文字与细网格线/锐角图框不被染色或圆角化，不留 off-palette 杂色或未统一字体。
 4. **如实交付与契约对齐**：文件名（扁平或嵌套如 `figures/series_a.svg`）与 `result.json` 顶层字段严格对齐 `/input/case.json` 的 `output_contract`；交付真实图稿与可复用配置，不虚报生图调用。
 
 ---
@@ -49,7 +49,8 @@ python3 -B "$SKILL_DIR/scripts/series_style_engine.py" inherit-config \
 
 ### Path A — 现有 SVG 系列原地统一（默认主路径）
 - 填写 `target_svgs`（仅列系列主图，排除素材 SVG）、`style_tokens`（锁定 `font_family`、`palette`、`stroke_width`、`corner_radius`、`background`）、`color_remapping`、`term_replacements`（自动幂等应用）与 `protected_by_file`。
-- **素材自动绑定**：设 `"auto_bind_assets": true`（默认开启，可设 `false` 或指定列表）时，引擎自动通过 `id` / `class` / `data-object` / `stage_to_asset` 匹配 `<g>` 槽位；若 `<g>` 缺少属性，自动按组内 `<text>` 标签回退匹配（如 `"Sample Tube"` ↔ `sample_tube`），注入统一着色的 `<defs><symbol>` + `<use>`，同时完整保留原有文字标签、坐标变换与箭头，并自动核验 `required_counts`。显式槽位绑定仍可通过 `asset_bindings` 指定。
+- **素材自动绑定**：设 `"auto_bind_assets": true`（默认开启，可设 `false` 或指定列表）时，引擎自动通过词边界匹配 `id` / `class` / `data-object` / `stage_to_asset`（含前缀 `step1_sample_tube` 与扁平 `<rect>/<circle>/<ellipse>/<image>` 占位符）；若 `<g>` 缺少属性，自动按组内或嵌套标签组 `<text>`（自动剥离编号/括号单位如 `"1. Sample Tube"`）回退匹配，注入 `<defs><symbol>` + `<use>` 且保护图标内部 `stroke-width`、自动规避图标与底部文字重叠，并核验 `required_counts`。显式槽位绑定仍可通过 `asset_bindings` 指定。
+- **术语与单位规范化**：`terms.csv` / `*glossary*.csv` 支持反序表头（`canonical,aliases`）与 `;`/`|` 多别名，并在单遍最长优先匹配中保护目标规范词不被二次替换；`build` 在 `term_replacements` 为空时自动加载输入目录术语表。
 
 ### Path B — 基于锁定配置编排全新可编辑 SVG（`compose_figures`）
 若任务要求新增一张可由给定素材与节点关系表达的系列图（如缺失的 `series_c`），在 `/app/work/series-spec.json` 添加 `compose_figures`（支持 `row` / `column` / `grid` 布局、`count` 多实例与自定义 `edges`）：

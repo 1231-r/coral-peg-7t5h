@@ -304,12 +304,35 @@ def select_layout(doc, item, n):
     if type(mi) != int or not 0 <= mi < len(doc.slide_masters):
         raise ValueError("unknown master")
     layouts = doc.slide_masters[mi].slide_layouts
+    if "layout_index" not in item and item.get("layout_name"):
+        wanted = str(item["layout_name"]).strip()
+        for idx, lay in enumerate(layouts):
+            if lay.name == wanted:
+                return lay, idx
+        for idx, lay in enumerate(layouts):
+            if lay.name.strip().lower() == wanted.lower():
+                return lay, idx
+        raise ValueError("unknown layout name: " + wanted)
     li = item.get("layout_index", 0 if n == 1 or len(layouts) == 1 else 1)
     if type(li) != int or not 0 <= li < len(layouts):
         raise ValueError("unknown layout")
     if item.get("layout_name") and layouts[li].name != item["layout_name"]:
         raise ValueError("layout name does not match index")
     return layouts[li], li
+
+
+def _soft_punct(s):
+    return (
+        str(s)
+        .replace("\u00a0", " ")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u2013", "-")
+        .replace("\u2014", "-")
+        .replace("\u2212", "-")
+    )
 
 
 def edit_runs(shape, old, new):
@@ -328,6 +351,18 @@ def edit_runs(shape, old, new):
     for para in shape.text_frame.paragraphs:
         if old in para.text:
             hits.append(para)
+    if not hits:
+        norm_old = _soft_punct(old)
+        cand = []
+        for para in shape.text_frame.paragraphs:
+            pt = para.text
+            np_txt = _soft_punct(pt)
+            if norm_old and np_txt.count(norm_old) == 1:
+                idx = np_txt.index(norm_old)
+                cand.append((para, pt[idx : idx + len(norm_old)]))
+        if len(cand) == 1:
+            edit_paragraph(cand[0][0], cand[0][1], new)
+            return
     if len(hits) != 1 or hits[0].text.count(old) != 1:
         raise ValueError("phrase absent or ambiguous")
     edit_paragraph(hits[0], old, new)
@@ -443,6 +478,28 @@ def chart_data(root, cfg):
     return data, rows
 
 
+def _enforce_signed_bar_safe(ch, values):
+    """For bar/column charts with negative values, disable invertIfNegative and keep axis labels clear of bars."""
+    import contextlib
+    ct = str(getattr(ch, "chart_type", ""))
+    if not ("BAR_" in ct or "COLUMN_" in ct):
+        return
+    if not any(v is not None and float(v) < 0 for v in values):
+        return
+    try:
+        for s in ch.series:
+            s.invert_if_negative = False
+    except Exception:
+        pass
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            from pptx.enum.chart import XL_AXIS_CROSSES, XL_TICK_LABEL_POSITION
+        ch.value_axis.crosses = XL_AXIS_CROSSES.AUTOMATIC
+        ch.category_axis.tick_label_position = XL_TICK_LABEL_POSITION.LOW
+    except Exception:
+        pass
+
+
 def add_chart(slide, area, root, cfg):
     import contextlib, sys
 
@@ -474,8 +531,13 @@ def add_chart(slide, area, root, cfg):
         ch.value_axis.has_title = True
         ch.value_axis.axis_title.text_frame.text = cfg["axis_title"]
         ch.value_axis.axis_title.text_frame.paragraphs[0].font.size = Pt(13)
-    if min(v for series in rows["values"].values() for v in series) >= 0 and cfg.get("kind") != "line":
+    flat_vals = [v for series in rows["values"].values() for v in series]
+    min_v = min(flat_vals)
+    if min_v >= 0 and cfg.get("kind") != "line":
         ch.value_axis.minimum_scale = 0
+    elif min_v < 0 and cfg.get("kind") != "line":
+        ch.value_axis.minimum_scale = math.floor(min_v * 1.22) if abs(min_v) >= 5 else min_v * 1.22
+    _enforce_signed_bar_safe(ch, flat_vals)
     if cfg.get("labels", True):
         plot = ch.plots[0]
         plot.has_data_labels = True
@@ -484,7 +546,7 @@ def add_chart(slide, area, root, cfg):
         if cfg.get("kind") != "line":
             plot.data_labels.position = XL_LABEL_POSITION.OUTSIDE_END
     if cfg.get("kind", "column") == "column" and cfg.get("labels", True):
-        peak = max(x for col in rows["values"].values() for x in col)
+        peak = max(flat_vals)
         if peak > 0:
             ch.value_axis.maximum_scale = math.ceil(peak * 1.22) if peak >= 5 else peak * 1.22
     return gf
@@ -532,6 +594,7 @@ def patch(slide, item, root):
                 raise ValueError("Updated data above fixed axis maximum")
             axis.maximum_scale = None
         obj.chart.replace_data(data)
+        _enforce_signed_bar_safe(obj.chart, values)
         if (
             cfg.get("allow_axis_change")
             and "COLUMN_CLUSTERED" in str(obj.chart.chart_type)
@@ -546,6 +609,123 @@ def patch(slide, item, root):
     return records
 
 
+def _parse_chart_num(val):
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val), False
+    s = str(val).strip().replace(",", "").replace("−", "-")
+    is_pct = s.endswith("%")
+    if is_pct:
+        s = s[:-1].strip()
+    return float(s), is_pct
+
+
+def update_chart_point(shape, task):
+    """Surgically update a single chart point (handling %/decimal scale and unnamed 1-series charts) and sync workbook."""
+    import contextlib
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            from pptx.chart.data import CategoryChartData
+    except ImportError as exc:
+        raise RuntimeError("Install the required package for this operation: " + str(exc.name)) from exc
+    if not shape.has_chart or len(shape.chart.plots) != 1:
+        raise ValueError("Select one simple category chart")
+    old = read_chart(shape)
+    labels = list(old["labels"])
+    cat = str(task["category"])
+    if cat not in labels:
+        raise ValueError("Unknown chart category: " + cat)
+    ci = labels.index(cat)
+    s_list = old["series"]
+    sname = task.get("series")
+    if sname is not None and str(sname) != "":
+        matches = [i for i, s in enumerate(s_list) if s["name"] == str(sname)]
+        if len(matches) != 1:
+            raise ValueError("Unknown or ambiguous chart series: " + str(sname))
+        si = matches[0]
+    elif "series_index" in task:
+        si = int(task["series_index"])
+        if not 0 <= si < len(s_list):
+            raise ValueError("series_index out of range")
+    elif len(s_list) == 1:
+        si = 0
+    else:
+        raise ValueError("Specify series name for multi-series chart")
+    cur_v = float(s_list[si]["values"][ci])
+    new_v, new_is_pct = _parse_chart_num(task["new"])
+    # Handle decimal-stored percentages (e.g. chart stores 0.83 while task says old="83%", new="85%")
+    if task.get("old") is not None:
+        old_v, old_is_pct = _parse_chart_num(task["old"])
+        if math.isclose(cur_v, old_v, rel_tol=1e-6, abs_tol=1e-9):
+            pass
+        elif (old_is_pct or abs(cur_v) <= 1.5) and math.isclose(cur_v, old_v / 100.0, rel_tol=1e-6, abs_tol=1e-9):
+            new_v = new_v / 100.0
+        else:
+            raise ValueError(f"Chart point precondition failed: current={cur_v}, expected={task['old']}")
+    elif new_is_pct and 0 <= abs(cur_v) <= 1.5 and abs(new_v) > 1.5:
+        new_v = new_v / 100.0
+    if math.isclose(cur_v, new_v, rel_tol=1e-12, abs_tol=1e-12):
+        raise ValueError("No effective change in update_chart_point")
+    data = CategoryChartData()
+    data.categories = labels
+    val_map = {}
+    for idx, s in enumerate(s_list):
+        vals = list(s["values"])
+        if idx == si:
+            vals[ci] = new_v
+        data.add_series(s["name"], vals)
+        val_map[s["name"]] = vals
+    axis = shape.chart.value_axis
+    all_vals = [x for col in val_map.values() for x in col]
+    if axis.minimum_scale is not None and min(all_vals) < axis.minimum_scale:
+        axis.minimum_scale = None
+    if axis.maximum_scale is not None and max(all_vals) > axis.maximum_scale:
+        axis.maximum_scale = None
+    shape.chart.replace_data(data)
+    _enforce_signed_bar_safe(shape.chart, all_vals)
+    src_obj = {"labels": labels, "values": val_map, "source": str(task.get("source") or "inline_chart_point")}
+    verify_workbook(shape, src_obj)
+    return {
+        "shape_id": shape.shape_id,
+        "before_chart": old,
+        "after_chart": read_chart(shape),
+        "source": src_obj,
+        "category": cat,
+        "series": s_list[si]["name"],
+        "old_value": cur_v,
+        "new_value": new_v,
+    }
+
+
+def _svg_blob_to_png(blob):
+    """Best-effort SVG-to-PNG conversion (cairosvg / rsvg-convert / inkscape) so SVG assets never crash Pillow."""
+    head = blob[:512].lstrip()
+    if not (head.startswith(b"<svg") or (head.startswith(b"<?xml") and b"<svg" in blob[:2048])):
+        return blob
+    try:
+        import cairosvg  # type: ignore
+        return cairosvg.svg2png(bytestring=blob, scale=2.0)
+    except Exception:
+        pass
+    import pathlib, shutil, subprocess, tempfile
+    for cmd_name in ("rsvg-convert", "inkscape"):
+        exe = shutil.which(cmd_name)
+        if exe:
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    sp = pathlib.Path(td) / "in.svg"
+                    dp = pathlib.Path(td) / "out.png"
+                    sp.write_bytes(blob)
+                    if cmd_name == "rsvg-convert":
+                        r = subprocess.run([exe, "-d", "180", "-p", "180", "-o", str(dp), str(sp)], stdin=subprocess.DEVNULL, capture_output=True, timeout=25)
+                    else:
+                        r = subprocess.run([exe, str(sp), "--export-type=png", f"--export-filename={dp}"], stdin=subprocess.DEVNULL, capture_output=True, timeout=25)
+                    if r.returncode == 0 and dp.is_file():
+                        return dp.read_bytes()
+            except Exception:
+                pass
+    raise ValueError("SVG rasterization unavailable (convert SVG to PNG/PDF or install cairosvg/rsvg-convert)")
+
+
 def picture(slide, area, blob):
     import contextlib, sys
 
@@ -554,6 +734,7 @@ def picture(slide, area, blob):
             from PIL import Image
     except ImportError as exc:
         raise RuntimeError("Install the required package for this operation: " + str(exc.name)) from exc
+    blob = _svg_blob_to_png(blob)
     with Image.open(io.BytesIO(blob)) as pic:
         iw, ih = pic.size
     x, y, w, h = area
@@ -575,11 +756,19 @@ def clip_pdf(root, cfg):
         if type(n) != int or not 1 <= n <= len(doc):
             raise ValueError("unknown PDF page")
         pg = doc[n - 1]
-        area = pdf.Rect(*cfg["rect_pt"])
-        if pg.rotation or area.is_empty or not pg.rect.contains(area):
+        raw_area = pdf.Rect(*cfg["rect_pt"])
+        rot = int(getattr(pg, "rotation", 0) or 0) % 360
+        area = raw_area
+        if rot and (cfg.get("coord_space") == "unrotated" or (not pg.rect.contains(area) and pg.cropbox.contains(area))):
+            area = raw_area * pg.rotation_matrix
+        if area.is_empty or not pg.rect.contains(area):
             raise ValueError("review rotation or PDF crop")
         scale = min(4, 2400 / max(area.width, area.height))
         pix = pg.get_pixmap(matrix=pdf.Matrix(scale, scale), clip=area, alpha=False)
+        if pix.is_unicolor and rot and area == raw_area and pg.cropbox.contains(raw_area):
+            alt = raw_area * pg.rotation_matrix
+            if not alt.is_empty and pg.rect.contains(alt):
+                pix = pg.get_pixmap(matrix=pdf.Matrix(scale, scale), clip=alt, alpha=False)
         if pix.is_unicolor:
             raise ValueError("blank crop")
         return pix.tobytes("png")
@@ -1127,5 +1316,106 @@ def summarize_pdf_geometry(pages):
         "clipped_text_pages": [p["page"] for p in audited if p["pdf_geometry"].get("clipped_body_text_count", 0) > 0],
         "clipped_image_pages": [p["page"] for p in audited if p["pdf_geometry"].get("clipped_image_count", 0) > 0],
         "dense_overflow_pages": [p["page"] for p in audited if p["pdf_geometry"].get("dense_overflow")],
+    }
+
+
+def audit_font_substitution(pptx_path, pdf_path=None):
+    """Advisory, non-blocking audit comparing active-slide & theme declared fonts against exported PDF fonts."""
+    import pathlib, posixpath, shutil, subprocess, zipfile
+    import xml.etree.ElementTree as ET
+
+    declared = set()
+    try:
+        with zipfile.ZipFile(str(pptx_path), "r") as zf:
+            names = set(zf.namelist())
+            scan_parts = {n for n in names if n.startswith("ppt/slides/") and n.endswith(".xml")}
+            # Resolve only layouts bound to actual slides via slide rels (avoids unused-layout noise)
+            for sname in list(scan_parts):
+                rel_p = "ppt/slides/_rels/" + posixpath.basename(sname) + ".rels"
+                if rel_p in names:
+                    try:
+                        rroot = ET.fromstring(zf.read(rel_p))
+                        for rel in rroot:
+                            tgt = rel.get("Target") or ""
+                            if "slideLayouts/" in tgt:
+                                resolved = posixpath.normpath(posixpath.join("ppt/slides", tgt))
+                                if resolved in names:
+                                    scan_parts.add(resolved)
+                    except Exception:
+                        pass
+            for n in names:
+                if n.startswith("ppt/theme/") and n.endswith(".xml"):
+                    scan_parts.add(n)
+            for part in scan_parts:
+                try:
+                    root = ET.fromstring(zf.read(part))
+                except Exception:
+                    continue
+                is_theme = part.startswith("ppt/theme/")
+                for el in root.iter():
+                    tag = el.tag.split("}")[-1]
+                    if tag in ("latin", "ea", "cs"):
+                        tf = (el.get("typeface") or "").strip()
+                        if tf and not tf.startswith("+") and (not is_theme or tag == "latin"):
+                            declared.add(tf)
+    except Exception:
+        pass
+
+    pdf_fonts = set()
+    if pdf_path and pathlib.Path(pdf_path).is_file():
+        pm = _load_pymupdf()
+        if pm is not None:
+            try:
+                with pm.open(str(pdf_path)) as doc:
+                    for pg in doc:
+                        for f in pg.get_fonts() or []:
+                            fname = str(f[3] if len(f) > 3 else "").strip()
+                            if "+" in fname:
+                                fname = fname.split("+", 1)[1]
+                            base = fname.split("-")[0].split(",")[0].strip()
+                            if base:
+                                pdf_fonts.add(base)
+            except Exception:
+                pass
+
+    installed = set()
+    fc = shutil.which("fc-list")
+    if fc:
+        try:
+            proc = subprocess.run([fc, ":", "family"], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8)
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    for fam in line.split(","):
+                        if fam.strip():
+                            installed.add(fam.strip().lower())
+        except Exception:
+            pass
+
+    def _nf(s):
+        return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", s.lower())
+
+    pdf_n = {_nf(x) for x in pdf_fonts}
+    inst_n = {_nf(x) for x in installed}
+    suspected = []
+    if declared and (pdf_n or inst_n):
+        for fam in sorted(declared):
+            nf = _nf(fam)
+            if not nf:
+                continue
+            in_pdf = any(nf in p or p in nf for p in pdf_n) if pdf_n else False
+            in_inst = any(nf == i or nf in i for i in inst_n) if inst_n else False
+            if (pdf_n and not in_pdf) or (not pdf_n and inst_n and not in_inst):
+                suspected.append(fam)
+    advisories = []
+    if suspected:
+        advisories.append(
+            f"font_substitution_check: active PPTX font(s) {suspected[:6]} may substitute during PDF export "
+            f"(rendered PDF fonts: {sorted(pdf_fonts)[:6] or ['unavailable']}); verify margins"
+        )
+    return {
+        "active_declared_fonts": sorted(declared),
+        "pdf_fonts": sorted(pdf_fonts),
+        "suspected_substitutions": suspected,
+        "warnings": advisories,
     }
 

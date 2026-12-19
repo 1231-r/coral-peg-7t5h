@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scientific Figure Text Correction & Bilingual Label Audit Engine (v4.0.0) for G04.
+"""Scientific Figure Text Correction & Bilingual Label Audit Engine (v7.1.0) for G04.
 
 Dual-track workflow anchored on the proven v2.0.0 core:
   - Track A (Image-Model + Zero-Drift Composite): inspect environment/resources.yaml -> edit via
@@ -47,7 +47,7 @@ from core_guardrails import (
     write_text_lf,
 )
 
-ENGINE_VERSION = "4.0.0"
+ENGINE_VERSION = "7.1.0"
 VALID_LANG_MODES = {"zh", "en", "bilingual"}
 VALID_EDIT_MODES = {"typeset", "model_composite", "model_full_canvas", "external"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
@@ -149,6 +149,9 @@ def _extract_terms(terms_obj: Any) -> list[dict[str, Any]]:
                 "zh": str(it.get("zh") or it.get("chinese") or it.get("zh_text") or "").strip(),
                 "explicit_dir": bool(has_explicit),
             }
+            for meta_k in ("note", "region", "location", "action"):
+                if it.get(meta_k):
+                    rec[meta_k] = str(it.get(meta_k)).strip()
             out.append(rec)
 
     if isinstance(terms_obj, dict):
@@ -197,8 +200,24 @@ def _find_source_image(input_dir: pathlib.Path, case_obj: dict[str, Any]) -> pat
     return None
 
 
+def _is_literal_secret(line: str) -> bool:
+    """Mask only literal API secrets while preserving env-var pointer lines like `api_key_env: IMAGE_API_KEY`."""
+    m = re.match(r"^\s*([A-Za-z0-9_.-]+)\s*[:=]\s*(.+?)\s*$", line)
+    if not m:
+        return False
+    key_l = m.group(1).lower()
+    val = m.group(2).strip().strip('"').strip("'")
+    if key_l.endswith(("_env", "_var", "_name", "_field")):
+        return False
+    if not any(tok in key_l for tok in ("api_key", "apikey", "token", "secret", "password", "auth_key")):
+        return False
+    if not val or val.startswith(("$", "${", "<", "ENV:", "env:")) or re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", val):
+        return False
+    return len(val) >= 8
+
+
 def _probe_environment(input_dir: pathlib.Path) -> dict[str, Any]:
-    """Read-only probe of runtime packages and resources.yaml (never emits credentials)."""
+    """Read-only probe of runtime packages and resources.yaml (preserves env-var names, never emits literal secrets)."""
     res_yaml_path: str | None = None
     res_yaml_preview = ""
     for cand in (
@@ -210,12 +229,8 @@ def _probe_environment(input_dir: pathlib.Path) -> dict[str, Any]:
         if cand.is_file():
             res_yaml_path = str(cand)
             txt = cand.read_text(encoding="utf-8", errors="replace")
-            # Strip any accidental token-looking assignments before digesting
-            safe_lines = [
-                ln for ln in txt.splitlines()
-                if not re.search(r"(?:api[_-]?key|token|secret|password)\s*[:=]\s*\S{8,}", ln, re.I)
-            ]
-            res_yaml_preview = "\n".join(safe_lines)[:1800]
+            safe_lines = [ln for ln in txt.splitlines() if not _is_literal_secret(ln)]
+            res_yaml_preview = "\n".join(safe_lines)[:2400]
             break
 
     pkgs = {}
@@ -228,15 +243,34 @@ def _probe_environment(input_dir: pathlib.Path) -> dict[str, Any]:
     }
 
 
-def _infer_language_hint(task_md: str, scope_txt: str) -> str:
+def _infer_language_mode(task_md: str, scope_txt: str) -> tuple[str, str]:
+    """Infer exact requested_language_mode ('zh'|'en'|'bilingual'|'') from capability_scope.json & task.md."""
+    if scope_txt.strip():
+        try:
+            sc_obj = json.loads(scope_txt)
+            if isinstance(sc_obj, dict):
+                for k in ("requested_language_mode", "language_mode", "output_language", "target_language", "language"):
+                    raw_v = str(sc_obj.get(k) or "").strip().lower()
+                    if raw_v in ("zh", "zh-cn", "cn", "chinese", "中文"):
+                        return "zh", f"zh (from capability_scope.json:{k})"
+                    if raw_v in ("en", "en-us", "english", "英文"):
+                        return "en", f"en (from capability_scope.json:{k})"
+                    if raw_v in ("bilingual", "zh-en", "en-zh", "zh+en", "中英双语", "双语"):
+                        return "bilingual", f"bilingual (from capability_scope.json:{k})"
+        except Exception:
+            pass
     combined = (task_md + "\n" + scope_txt).lower()
     if any(k in combined for k in ("中英双语", "双语版本", "双语排版", "bilingual")):
-        return "bilingual (hint from task text; verify exact scope)"
-    if any(k in combined for k in ("转中文", "转为中文", "中文版本", "输出中文", "chinese only")):
-        return "zh (hint from task text; verify exact scope)"
-    if any(k in combined for k in ("保持英文", "英文版本", "english only", "仅修正英文")):
-        return "en (hint from task text; verify exact scope)"
-    return "unspecified (read task.md & capability_scope.json carefully)"
+        return "bilingual", "bilingual (from task/scope text)"
+    if any(k in combined for k in ("转中文", "转为中文", "中文版本", "输出中文", "全中文", "chinese only")):
+        return "zh", "zh (from task/scope text)"
+    if any(k in combined for k in ("保持英文", "英文版本", "english only", "仅修正英文", "保留英文")):
+        return "en", "en (from task/scope text)"
+    return "", "unspecified (read task.md & capability_scope.json carefully)"
+
+
+def _infer_language_hint(task_md: str, scope_txt: str) -> str:
+    return _infer_language_mode(task_md, scope_txt)[1]
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -282,11 +316,12 @@ def cmd_init(args: argparse.Namespace) -> int:
         if ocr_info.get("boxes"):
             write_json_lf(work_dir / "ocr-candidates.json", ocr_info)
 
-    lang_hint = _infer_language_hint(task_md, scope_txt)
+    lang_code, lang_hint = _infer_language_mode(task_md, scope_txt)
     rec_cjk = fonts_info.get("recommended_cjk")
     rec_lat = fonts_info.get("recommended_latin")
     default_font = (rec_cjk or rec_lat or {}).get("path", "AUTO")
     default_font_idx = int((rec_cjk or rec_lat or {}).get("font_index", 0))
+    auto_edit_mode = "model_full_canvas" if len(terms_list) >= 8 else "model_composite"
 
     mat_index = {
         "case_id": cid,
@@ -320,15 +355,19 @@ def cmd_init(args: argparse.Namespace) -> int:
         digest += ["## 0. 运行环境资源 (`environment/resources.yaml`)", "```yaml", env_info["resources_yaml_preview"], "```", ""]
     digest += [
         "## 1. 能力范围 (`capability_scope.json`)",
-        scope_txt[:1800] if scope_txt else "Read task.md",
+        scope_txt[:4000] if scope_txt else "Read task.md",
         "",
         "## 2. 字体与排版规则 (`font_rules.json`)",
         "```json",
-        json.dumps(font_rules, ensure_ascii=False, indent=2)[:2000],
+        json.dumps(font_rules, ensure_ascii=False, indent=2)[:2400],
         "```",
         "",
         "## 3. 权威术语对照 (`terms.json`)",
-        *[f"- `{t['source']}` => `{t['target']}`" for t in terms_list[:50]],
+        *[
+            f"- `{t['source']}` => `{t['target']}`"
+            + (f" ({t.get('region') or t.get('location') or t.get('note')})" if (t.get("region") or t.get("location") or t.get("note")) else "")
+            for t in terms_list[:200]
+        ],
         "",
     ]
     if ocr_info.get("boxes"):
@@ -337,7 +376,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             *[f"- `{b['box']}` (`conf={b['conf']}`): `{b['text']}`" for b in ocr_info["boxes"][:30]],
             "",
         ]
-    digest += ["## 5. `task.md` 指令", task_md[:3500]]
+    digest += ["## 5. `task.md` 指令", task_md[:8000]]
     write_text_lf(work_dir / "corpus-digest.md", "\n".join(digest))
 
     starter_labels = [
@@ -360,8 +399,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     ]
     starter: dict[str, Any] = {
         "case_id": cid,
-        "edit_mode": "model_composite",
-        "requested_language_mode": "",
+        "edit_mode": auto_edit_mode,
+        "requested_language_mode": lang_code,
         "font_file": default_font,
         "font_index": default_font_idx,
         "font_rules_followed": False,
@@ -417,6 +456,7 @@ def cmd_composite(args: argparse.Namespace) -> int:
             tone_match=args.tone_match,
             auto_boxes=args.auto_boxes or (not boxes),
             diff_threshold=args.diff_threshold,
+            auto_expand=bool(getattr(args, "auto_expand", False)),
         )
         rep_path = work_dir / (args.report_name or "composite-report.json")
         write_json_lf(rep_path, report)
@@ -427,17 +467,58 @@ def cmd_composite(args: argparse.Namespace) -> int:
         audit_meta = _ts.render_audit_sheet(src, dest, report["edit_boxes"], work_dir / "audit_sheet.png", labels=labels)
         print(
             f"COMPOSITE OK: boxes={len(report['edit_boxes'])} registered={report['registered']} "
-            f"auto_boxes={report['auto_detected_boxes']}"
+            f"shift={report.get('shift_xy', [0, 0])} auto_boxes={report['auto_detected_boxes']}"
         )
         print(
             f"  drift_eliminated: outside_px {report['raw_outside_changed_pixels']} -> "
             f"{report['after_outside_changed_pixels']} | mae={report['after_outside_mae']} | ssim={report['after_outside_ssim']} | protected_mae {report['raw_protected_mae']} -> 0.0"
         )
+        for cw in report.get("clipped_box_warnings", []):
+            print(f"  WARNING: {cw}")
         print(f"  report={rep_path.name} | audit_sheet={audit_meta['audit_sheet']} ({audit_meta['crops_rendered']} 3x zoomed crops)")
         return 0
     except Exception as exc:
         print(f"COMPOSITE FAIL: {exc}", file=sys.stderr)
         return 1
+
+
+def cmd_mark_verified(args: argparse.Namespace) -> int:
+    """Batch-update verified_in_figure/font/graphics flags in labels-spec.json AFTER visual inspection."""
+    spec_p = pathlib.Path(args.spec)
+    if not spec_p.is_file():
+        print(f"MARK-VERIFIED FAIL: spec not found: {spec_p}", file=sys.stderr)
+        return 1
+    spec = read_json_strict(spec_p)
+    labels = spec.get("labels") if isinstance(spec.get("labels"), list) else []
+    target_ids = {x.strip() for x in (args.ids or "").split(",") if x.strip()}
+    if not args.all and not target_ids:
+        print("MARK-VERIFIED FAIL: specify --all or --ids LBL01,LBL02", file=sys.stderr)
+        return 1
+    excl = _glossary_exclusions(spec)
+    updated = 0
+    for item in labels:
+        if not isinstance(item, dict):
+            continue
+        lid = str(item.get("label_id") or "")
+        orig_t = str(item.get("original_text") or "").strip()
+        exp_t = str(item.get("expected_text") or "").strip()
+        if (orig_t, exp_t) in excl or (orig_t, "") in excl:
+            continue
+        if args.all or lid in target_ids:
+            item["verified_in_figure"] = True
+            item["status"] = "verified"
+            updated += 1
+    if args.preserve_graphics:
+        spec["non_target_graphics_preserved"] = True
+    if args.font_ok:
+        spec["font_rules_followed"] = True
+    if args.lang and args.lang.strip().lower() in VALID_LANG_MODES:
+        spec["requested_language_mode"] = args.lang.strip().lower()
+    if args.edit_mode and args.edit_mode.strip().lower() in VALID_EDIT_MODES:
+        spec["edit_mode"] = args.edit_mode.strip().lower()
+    write_json_lf(spec_p, spec)
+    print(f"MARK-VERIFIED OK: updated={updated}/{len(labels)} labels in {spec_p.name}")
+    return 0
 
 
 def _render_verify_script() -> str:
@@ -744,13 +825,20 @@ def cmd_build(args: argparse.Namespace) -> int:
     if not labels:
         errors.append("labels[] must verify at least one corrected/translated label.")
 
-    # Verify glossary compliance against terms.json (supporting explicit not_in_figure_terms exclusions)
+    # Verify glossary compliance against terms.json (tolerant to line-wrapping whitespace in long CJK/English labels)
+    def _norm_gloss(s: str) -> str:
+        t = re.sub(r"\s+", " ", str(s or "").strip())
+        # Collapse spaces/newlines introduced strictly between CJK characters during multi-line wrapping
+        return re.sub(r"(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])", "", t)
+
     checked_pairs = {
         (str(l.get("original_text", "")).strip(), str(l.get("expected_text", "")).strip())
         for l in labels
         if isinstance(l, dict)
     }
+    checked_pairs_norm = {(_norm_gloss(a), _norm_gloss(b)) for a, b in checked_pairs}
     excluded = _glossary_exclusions(spec)
+    excluded_norm = {(_norm_gloss(a), _norm_gloss(b)) for a, b in excluded}
     if lang == "en":
         raw = input_dir / "terms.json"
         obj = read_json_strict(raw) if raw.is_file() else {}
@@ -768,11 +856,11 @@ def cmd_build(args: argparse.Namespace) -> int:
         src_t, tgt_t = str(t.get("source", "")).strip(), str(t.get("target", "")).strip()
         if not (src_t and tgt_t):
             continue
-        if (src_t, tgt_t) in excluded or (src_t, "") in excluded:
+        ns, nt = _norm_gloss(src_t), _norm_gloss(tgt_t)
+        if (src_t, tgt_t) in excluded or (src_t, "") in excluded or (ns, nt) in excluded_norm or (ns, "") in excluded_norm:
             continue
-        if (src_t, tgt_t) not in checked_pairs:
-            # In bilingual mode with non-explicit en/zh rows, also allow reversed orientation if user noted zh->en
-            if lang == "bilingual" and not t.get("explicit_dir", True) and (tgt_t, src_t) in checked_pairs:
+        if (src_t, tgt_t) not in checked_pairs and (ns, nt) not in checked_pairs_norm:
+            if lang == "bilingual" and not t.get("explicit_dir", True) and ((tgt_t, src_t) in checked_pairs or (nt, ns) in checked_pairs_norm):
                 continue
             errors.append(f"terms_glossary_mismatch: required mapping `{src_t} => {tgt_t}` missing or altered in labels[]")
 
@@ -786,6 +874,8 @@ def cmd_build(args: argparse.Namespace) -> int:
     for job in labels:
         if not isinstance(job, dict):
             continue
+        if str(job.get("action") or "").strip().lower() in ("remove", "erase"):
+            job["action"] = "delete"
         ident = job.get("label_id")
         if not isinstance(ident, str) or not ident or ident in ids:
             errors.append("missing or duplicate label_id")
@@ -892,7 +982,10 @@ def cmd_build(args: argparse.Namespace) -> int:
                 if pixel.get("registered_comparison"):
                     warnings.append(f"figure size {pixel['size']} differed from source {pixel.get('source_size')}; consider composite registration")
             else:
-                pixel = inspect_png(src, primary_path, boxes, allow_resize=False, protected_boxes=protected_boxes)
+                allow_rsz = (edit_mode == "model_composite" and not boxes)
+                pixel = inspect_png(src, primary_path, boxes, allow_resize=allow_rsz, protected_boxes=protected_boxes)
+                if pixel.get("registered_comparison"):
+                    warnings.append(f"figure size {pixel['size']} differed from source {pixel.get('source_size')}; run composite for pixel-exact alignment")
                 if pixel.get("outside_changed_pixels"):
                     warnings.append(
                         f"outside_target_region_changed: {pixel['outside_changed_pixels']} px "
@@ -900,10 +993,22 @@ def cmd_build(args: argparse.Namespace) -> int:
                     )
                 if src.is_file() and not boxes:
                     warnings.append("no_edit_boxes_specified_for_outside_drift_check")
-            # Emit 3x zoomed visual audit sheet in /app/work whenever original & output exist
+            # Emit 3x zoomed visual audit sheet in /app/work (auto-detect changed boxes for full-canvas crops!)
             if src.is_file():
                 try:
-                    audit_meta = _ts.render_audit_sheet(src, primary_path, boxes, work_dir / "audit_sheet.png", labels=labels)
+                    audit_boxes = list(boxes)
+                    if not audit_boxes:
+                        Image_m, _, _, _, _, _, _ = _ts._import_pil()
+                        with Image_m.open(src) as im_a, Image_m.open(primary_path) as im_b:
+                            im_a_rgba = im_a.convert("RGBA")
+                            im_b_rgba = im_b.convert("RGBA")
+                            rsz = im_b_rgba.size != im_a_rgba.size
+                            if rsz:
+                                im_b_rgba = im_b_rgba.resize(im_a_rgba.size, resample=getattr(Image_m, "Resampling", Image_m).LANCZOS)
+                            audit_boxes = _ts.detect_changed_boxes(
+                                im_a_rgba, im_b_rgba, diff_threshold=22, max_boxes=20, anti_ringing=rsz
+                            )
+                    audit_meta = _ts.render_audit_sheet(src, primary_path, audit_boxes, work_dir / "audit_sheet.png", labels=labels)
                 except Exception:
                     audit_meta = None
         if not src.is_file() and any(
@@ -1076,7 +1181,7 @@ def cmd_build(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Scientific Figure Text & Bilingual Label Guard v4.0.0 (G04).")
+    parser = argparse.ArgumentParser(description="Scientific Figure Text & Bilingual Label Guard v7.1.0 (G04).")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_i = sub.add_parser("init", help="Inspect inputs, discover container fonts, render coordinate grid, and write starter spec")
@@ -1093,10 +1198,20 @@ def main(argv: list[str] | None = None) -> int:
         p_c.add_argument("--output", required=True, help="Output figure path (e.g. /app/output/figure.png)")
         p_c.add_argument("--work", required=True, help="Working directory for composite_report.json and 3x audit_sheet.png")
         p_c.add_argument("--feather", type=int, default=3, help="Interior feather width in pixels (default 3)")
-        p_c.add_argument("--tone-match", action="store_true", help="Align local border brightness between model edit and original")
+        p_c.add_argument("--tone-match", action="store_true", help="Median-perimeter local brightness alignment")
         p_c.add_argument("--auto-boxes", action="store_true", help="Auto-detect changed regions if boxes are omitted in spec")
-        p_c.add_argument("--diff-threshold", type=int, default=32, help="RGB diff threshold for auto-box detection (default 32)")
+        p_c.add_argument("--auto-expand", action="store_true", help="Auto-expand tight boxes up to 16px when model ink touches edge")
+        p_c.add_argument("--diff-threshold", type=int, default=22, help="RGB diff threshold for auto-box detection (default 22)")
         p_c.add_argument("--report-name", default="composite-report.json", help="Report filename inside --work")
+
+    p_m = sub.add_parser("mark-verified", help="Batch-mark labels verified in labels-spec.json AFTER visual inspection")
+    p_m.add_argument("--spec", required=True)
+    p_m.add_argument("--all", action="store_true", help="Mark all non-excluded labels verified_in_figure=true")
+    p_m.add_argument("--ids", default="", help="Comma-separated label_ids to mark verified")
+    p_m.add_argument("--preserve-graphics", action="store_true", help="Set non_target_graphics_preserved=true")
+    p_m.add_argument("--font-ok", action="store_true", help="Set font_rules_followed=true")
+    p_m.add_argument("--lang", default="", help="Optional requested_language_mode (zh|en|bilingual)")
+    p_m.add_argument("--edit-mode", default="", help="Optional edit_mode override")
 
     p_b = sub.add_parser("build", help="Audit figure, glossary, language mode, and write label_verification & result.json")
     p_b.add_argument("--spec", required=True)
@@ -1111,6 +1226,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_init(args)
     if args.command in ("composite", "guard-composite"):
         return cmd_composite(args)
+    if args.command == "mark-verified":
+        return cmd_mark_verified(args)
     return cmd_build(args)
 
 

@@ -1,4 +1,4 @@
-# 科研绘图·系列图的素材与风格统一（v4.1.1）
+# 科研绘图·系列图的素材与风格统一（v7.1.0）
 
 ## 好任务
 
@@ -7,9 +7,9 @@
 ## 好作品
 
 以 [SKILL.md](SKILL.md) 为入口、双脚本引擎 `scripts/series_style_engine.py` + `scripts/core_guardrails.py` 驱动：
-1. **零样式泄漏的 CSS 剥离内联与视觉锁**：解析并内联全部 `<style>`（支持作用域选择器、`:root` 变量、`var()`、`rgba()`/`hsl()` 与命名色）后剥离旧 `<style>` 块，统一锁定调色板、字体、线宽与圆角，同时保留 `viewBox`、`<g>` 变换、虚线、透明填充与科学文本。
-2. **同目录素材区分与 `<symbol>`/`<use>` 智能复用**：自动区分同目录 `series_*.svg` 与素材 SVG，兼容扁平/嵌套/列表 `assets_map.json`（含 `required_counts` 与 `stage_to_asset`），支持含 `<text>` 的对象组与无属性标签回退（`label_ancestor`）注入兼容 PyMuPDF 与 SVG 2.0 的 `<symbol>`/`<use>`。
-3. **三路径与契约原生对齐**：内置 `compose_figures` 新图编排、缺失契约图自动生成 `/app/work/image_model_requests.json` 与无校验摩擦回填、`inherit-config` 不可变继承、扁平/嵌套路径自动路由、顶部带色卡条的 `series_contact_sheet.png`，以及 `style_config.json`、`asset_mapping.json`、`series-style-guide.md`、`panel-audit.csv`、`label-changes.csv` 与 `result.json` 完整交付。
+1. **零样式泄漏的安全视觉锁**：解析并内联全部 `<style>`（作用域选择器、`:root` 变量、`var()`、`rgba()` 精确透明度乘积、`hsl()` 与全部 148 个 CSS 命名色）后剥离旧 `<style>` 块；安全锁定调色板、中性文字/箭头/ `<marker>` 配色、按簇保护的字号、有边框填充卡片圆角（不圆化锐角图框与细网格线）及 `<symbol>` 内部线宽保护。
+2. **全形态素材解析与防遮挡 `<symbol>`/`<use>` 复用**：自动区分同目录 `series_*.svg` 与素材 SVG，兼容 `assets`/`objects`/`icons`/`stage_assets` 等多形态 `assets_map.json`；支持 `<g>` 与扁平 `<rect>/<circle>/<ellipse>/<image>` 占位符、词边界前缀 ID（`step1_sample_tube`）及带序号/括号标签回退，并自动裁剪卡片底部文字区避免图标压字。
+3. **真幂等术语与三路径契约交付**：支持反序表头（`canonical,aliases`）、`;`/`|` 多别名、单遍防二次替换与 `terms.csv` 授权单位规范化（`10 ml -> 10 mL`、`37 C -> 37 °C`）无误报通过 `panel_check`；内置 `compose_figures` 新图编排、缺失契约图自动生成 `/app/work/image_model_requests.json` 与无校验摩擦回填、`inherit-config` 不可变继承、`rsvg-convert`/`resvg`/`cairosvg`/`pymupdf` 级联渲染与完整可复用配置交付。
 
 ## 好效果
 

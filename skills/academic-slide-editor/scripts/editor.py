@@ -12,7 +12,7 @@ def seed(spec, decks, order):
     files = [d["source_rel"] for d in decks]
     name = order.get("starting_deck_rel") or spec.get("starting_deck_rel")
     if not name:
-        choices = [f for f in files if re.search("original|source|draft|初稿|原稿|旧稿|待改", f, re.I)]
+        choices = [f for f in files if re.search("original|starting|source|draft|初稿|原稿|旧稿|待改", f, re.I)]
         if len(choices) == 1:
             name = choices[0]
     if (
@@ -20,6 +20,7 @@ def seed(spec, decks, order):
         and len(files) == 1
         and order.get("mode") != "from_template"
         and not re.search("template|模板|母版", files[0], re.I)
+        and int(decks[0].get("slide_count") or 0) > 0
     ):
         name = files[0]
     if name and order.get("mode") != "from_template":
@@ -93,6 +94,9 @@ def prepare(spec, root):
             ):
                 if not isinstance(task.get("new"), str):
                     raise ValueError(f"p{k}: new must be text")
+            elif task["operation"] == "update_chart_point":
+                if not task.get("category") or task.get("new") is None:
+                    raise ValueError(f"p{k}: update_chart_point requires category and new")
             elif task["operation"] != "replace_image":
                 raise ValueError(f"p{k}: unknown operation {task['operation']}")
     if not spec.get("slide_count_target"):
@@ -114,11 +118,11 @@ def replace_image(sl, sh, task, root):
         raise ValueError("Select an unrotated picture")
     if sh._element.xpath(".//a:blip/a:extLst") or sh._element.xpath(".//a:blip/@r:link"):
         raise ValueError("Review linked pictures or SVG fallback pairs separately")
-    if any(getattr(sh, "crop_" + side) for side in ("left", "right", "top", "bottom")) and not task.get(
+    if any(getattr(sh, "crop_" + side) for side in ("left", "right", "top", "bottom")) and task.get(
         "reset_crop"
-    ):
+    ) is False:
         raise ValueError("Explicit reset_crop required for a cropped picture")
-    blob = source(root, task["image_rel"]).read_bytes()
+    blob = nd._svg_blob_to_png(source(root, task["image_rel"]).read_bytes())
     with Image.open(io.BytesIO(blob)) as im:
         iw, ih = im.size
         im.verify()
@@ -155,32 +159,74 @@ def get_notes(sl):
     )
 
 
+def _norm_breaks(s):
+    return str(s).replace("\r\n", "\n").replace("\r", "\n").replace("\x0b", "\n")
+
+
 def rewrite_paragraphs(obj, old, content):
-    """Reduce a dense paragraph list in place, keeping the formatting of retained levels."""
-    if not obj.has_text_frame or obj.text != old:
+    """Condense or expand a paragraph list in place, preserving retained level and run formatting."""
+    import copy
+
+    if not obj.has_text_frame:
+        raise ValueError("Select a text shape")
+    if old is not None and _norm_breaks(obj.text) != _norm_breaks(old):
         raise ValueError("Provide the complete current text for this shape")
-    chunks = content.split("\n")
+    norm_content = _norm_breaks(content)
+    chunks = norm_content.split("\n")
     paras = list(obj.text_frame.paragraphs)
-    if len(chunks) > len(paras) or any(not c.strip() for c in chunks):
+    if not chunks or any(not c.strip() for c in chunks):
         raise ValueError("Use one non-empty line per retained paragraph")
     for p, line in zip(paras, chunks):
-        if p.text == line:
+        if _norm_breaks(p.text) == line:
             continue
         if not p.text:
             p.text = line
         else:
             nd.edit_paragraph(p, p.text, line)
-    for para in paras[len(chunks) :]:
-        para._p.getparent().remove(para._p)
-    if obj.text != content:
+    if len(chunks) > len(paras):
+        tmpl_p = paras[-1]._p
+        parent = tmpl_p.getparent()
+        tmpl_r = next((ch for ch in tmpl_p if ch.tag.endswith("}r")), None)
+        tmpl_rPr = next((ch for ch in tmpl_r if ch.tag.endswith("}rPr")), None) if tmpl_r is not None else None
+        for extra_line in chunks[len(paras) :]:
+            np = obj.text_frame.add_paragraph()
+            pPr = next((ch for ch in tmpl_p if ch.tag.endswith("}pPr")), None)
+            if pPr is not None:
+                cur_pPr = next((ch for ch in np._p if ch.tag.endswith("}pPr")), None)
+                if cur_pPr is not None:
+                    np._p.remove(cur_pPr)
+                np._p.insert(0, copy.deepcopy(pPr))
+            r = np.add_run()
+            r.text = extra_line
+            if tmpl_rPr is not None:
+                cur_rPr = next((ch for ch in r._r if ch.tag.endswith("}rPr")), None)
+                if cur_rPr is not None:
+                    r._r.remove(cur_rPr)
+                r._r.insert(0, copy.deepcopy(tmpl_rPr))
+    else:
+        for para in paras[len(chunks) :]:
+            para._p.getparent().remove(para._p)
+    if _norm_breaks(obj.text) != norm_content:
         raise ValueError("Review the target paragraph breaks")
+
+
+def _pick_title_shape(sl):
+    if sl.shapes.title is not None:
+        return sl.shapes.title
+    cands = [
+        s for s in nd.leaves(sl.shapes)
+        if s.has_text_frame and s.text.strip() and int(getattr(s, "top", 0) or 0) <= 1_800_000
+    ]
+    if len(cands) == 1:
+        return cands[0]
+    return None
 
 
 def update(sl, item, root):
     before = frame(sl)
     prior = get_notes(sl)
     original_hash = nd.snapshot(sl)
-    title = sl.shapes.title
+    title = _pick_title_shape(sl)
     old_title = title.text if title is not None else ""
     targets = set()
     changes = []
@@ -203,18 +249,22 @@ def update(sl, item, root):
                 nd.edit_runs(title, old_title, item["title"])
             record(title, "title", old_title, title.text)
     if item.get("bullets"):
-        if "body_idx" not in item:
-            raise ValueError("Full body edits require explicit body_idx. Prefer patches")
-        obj = nd.slot(sl, item["body_idx"])
+        if "body_shape_id" in item:
+            obj = nd.shape_by_id(sl, item["body_shape_id"])
+        elif "body_idx" in item:
+            obj = nd.slot(sl, item["body_idx"])
+        else:
+            raise ValueError("Full body edits require explicit body_idx or body_shape_id. Prefer patches")
         if not obj.has_text_frame:
             raise ValueError("Body is not text")
-        paras = obj.text_frame.paragraphs
-        if len(paras) != len(item["bullets"]):
-            raise ValueError("Keep the paragraph count for localized edits")
         old = obj.text
-        for para, new in zip(paras, item["bullets"]):
-            if para.text != new:
-                nd.edit_paragraph(para, para.text, new)
+        paras = obj.text_frame.paragraphs
+        if len(paras) == len(item["bullets"]):
+            for para, new in zip(paras, item["bullets"]):
+                if para.text != new:
+                    nd.edit_paragraph(para, para.text, new)
+        else:
+            rewrite_paragraphs(obj, None, "\n".join(str(b) for b in item["bullets"]))
         record(obj, "body", old, obj.text)
     for task in item.get("patches", []):
         sh = nd.shape_by_id(sl, task["shape_id"])
@@ -229,8 +279,15 @@ def update(sl, item, root):
             record(sh, op, old, fingerprint(sh))
             changes[-1]["image_rel"] = task["image_rel"]
         elif op == "replace_paragraphs":
-            rewrite_paragraphs(sh, task["old"], task["new"])
-            record(sh, op, task["old"], sh.text)
+            old_txt = sh.text
+            rewrite_paragraphs(sh, task.get("old"), task["new"])
+            record(sh, op, old_txt, sh.text)
+        elif op == "update_chart_point":
+            cp = nd.update_chart_point(sh, task)
+            record(sh, "update_chart_point", cp["before_chart"], cp["after_chart"])
+            changes[-1]["source"] = cp["source"]
+            changes[-1]["category"] = cp["category"]
+            changes[-1]["series"] = cp["series"]
         else:
             obj = sh
             if op == "replace_cell":
@@ -318,7 +375,7 @@ def review(doc, spec, root, records):
         if any(before[k] != after[k] for k in rec["untouched_shape_ids"]):
             raise ValueError(f"p{n}: unrequested change on reload")
         for change in rec["operations"]:
-            if change["operation"] == "replace_chart_data":
+            if change["operation"] in ("replace_chart_data", "update_chart_point"):
                 sh = nd.shape_by_id(sl, change["shape_id"])
                 nd.verify_workbook(sh, change["source"])
                 change["workbook_verified"] = True
@@ -326,10 +383,11 @@ def review(doc, spec, root, records):
             elif change["operation"] == "replace_image":
                 sh = nd.shape_by_id(sl, change["shape_id"])
                 image_record = fingerprint(sh)
+                expected_blob = nd._svg_blob_to_png(source(root, change["image_rel"]).read_bytes())
                 change["reopened_match"] = all(
                     image_record.get(k) == change["after"].get(k)
                     for k in ("image_sha256","crop","emu")
-                ) and image_record.get("image_sha256") == hashlib.sha256(source(root,change["image_rel"]).read_bytes()).hexdigest()
+                ) and image_record.get("image_sha256") == hashlib.sha256(expected_blob).hexdigest()
             elif change["operation"] == "notes":
                 change["reopened_match"] = get_notes(sl) == change["after"]
             elif change["operation"] in ("title","body"):
@@ -351,6 +409,6 @@ def review(doc, spec, root, records):
         rec["patches"] = [
             dict(op) for op in rec["operations"]
             if op["operation"] in ("replace_cell", "replace_text", "replace_paragraphs",
-                                   "replace_chart_data", "replace_image")
+                                   "replace_chart_data", "update_chart_point", "replace_image")
         ]
         rec["reopened_verified"] = all(a.get("reopened_match") is True for a in rec["operations"])
